@@ -1,0 +1,30 @@
+# Local editor settings
+.vscode/
+
+# Python-generated files
+__pycache__/
+*.py[cod]
+
+# Local environments
+.venv/
+venv/
+
+# Downloaded model weights
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+
+# Local datasets and evaluation outputs
+DATASETS/
+data/
+dmaot/datasets/
+result/
+results/
+runs/
+logs/
+img_logs/
+
+# Logs and operating-system metadata
+*.log
+.DS_Store

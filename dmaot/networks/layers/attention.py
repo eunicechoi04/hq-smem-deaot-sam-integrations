@@ -370,43 +370,44 @@ class MultiheadLocalAttentionV2(nn.Module):
 
     def local2global(self, local_attn, height, width):
         batch_size = local_attn.size()[0]
-
-        pad_height = height + 2 * self.max_dis
-        pad_width = width + 2 * self.max_dis
-
-        if self.local_mask is not None and (height,
-                                            width) == self.last_size_2d:
-            local_mask = self.local_mask
-        else:
-            ky, kx = torch.meshgrid([
-                torch.arange(0, pad_height, device=local_attn.device),
-                torch.arange(0, pad_width, device=local_attn.device)
-            ])
-            qy, qx = torch.meshgrid([
-                torch.arange(0, height, device=local_attn.device),
-                torch.arange(0, width, device=local_attn.device)
-            ])
-
-            offset_y = qy.reshape(-1, 1) - ky.reshape(1, -1) + self.max_dis
-            offset_x = qx.reshape(-1, 1) - kx.reshape(1, -1) + self.max_dis
-
-            local_mask = (offset_y.abs() <= self.max_dis) & (offset_x.abs() <=
-                                                             self.max_dis)
-            local_mask = local_mask.view(1, 1, height * width, pad_height,
-                                         pad_width)
-            self.local_mask = local_mask
-
         global_attn = torch.zeros(
-            (batch_size, self.num_head, height * width, pad_height, pad_width),
-            device=local_attn.device)
-        global_attn[local_mask.expand(batch_size, self.num_head,
-                                      -1, -1, -1)] = local_attn.transpose(
-                                          -1, -2).reshape(-1)
-        global_attn = global_attn[:, :, :, self.max_dis:-self.max_dis,
-                                  self.max_dis:-self.max_dis].reshape(
-                                      batch_size, self.num_head,
-                                      height * width, height * width)
-
+            (
+                batch_size,
+                self.num_head,
+                height * width,
+                height * width,
+            ),
+            device=local_attn.device,
+            dtype=local_attn.dtype,
+        )
+        qy, qx = torch.meshgrid(
+            (
+                torch.arange(height, device=local_attn.device),
+                torch.arange(width, device=local_attn.device),
+            ),
+            indexing="ij",
+        )
+        q_flat = torch.arange(height * width, device=local_attn.device)
+        window_index = 0
+        for offset_y in range(-self.max_dis, self.max_dis + 1):
+            ky = qy + offset_y
+            for offset_x in range(-self.max_dis, self.max_dis + 1):
+                kx = qx + offset_x
+                valid = (
+                    (ky >= 0)
+                    & (ky < height)
+                    & (kx >= 0)
+                    & (kx < width)
+                )
+                if not torch.any(valid):
+                    window_index += 1
+                    continue
+                q_indices = q_flat.view(height, width)[valid]
+                k_indices = (ky * width + kx)[valid]
+                values = local_attn[:, :, window_index, :].transpose(-1, -2)
+                values = values[:, :, q_indices]
+                global_attn[:, :, q_indices, k_indices] = values
+                window_index += 1
         return global_attn
 
     def pad_and_unfold(self, x):
@@ -470,64 +471,57 @@ class MultiheadLocalAttentionV3(nn.Module):
             v = self.linear_V(v)
 
         hidden_dim = c // self.num_head
-
         relative_emb = self.relative_emb_k(q)
-        relative_emb = relative_emb.view(n, self.num_head,
-                                         self.window_size * self.window_size,
-                                         h * w)
-        padded_local_mask, local_mask = self.compute_mask(h,
-                                                          w,
-                                                          device=q.device)
-        qk_mask = (~padded_local_mask).float()
-
-        # Scale
-        q = q / self.T
-
-        q = q.view(-1, self.num_head, hidden_dim, h * w)
-        k = k.view(-1, self.num_head, hidden_dim, h * w)
-        v = v.view(-1, self.num_head, hidden_dim, h * w)
-
-        qk = q.transpose(-1, -2) @ k  # [B, nH, kL, qL]
-
         pad_pixel = self.max_dis * self.dilation
+        window_area = self.window_size * self.window_size
+        token_count = h * w
+        q = q.view(n, self.num_head, hidden_dim, token_count) / self.T
+        k = k.view(n, c, h, w)
+        v = v.view(n, c, h, w)
 
-        padded_qk = F.pad(qk.view(-1, self.num_head, h * w, h, w),
-                          (pad_pixel, pad_pixel, pad_pixel, pad_pixel),
-                          mode='constant',
-                          value=-1e+8 if qk.dtype == torch.float32 else -1e+4)
+        unfolded_k = F.unfold(
+            k,
+            kernel_size=self.window_size,
+            dilation=self.dilation,
+            padding=pad_pixel,
+        ).view(n, self.num_head, hidden_dim, window_area, token_count)
+        unfolded_v = F.unfold(
+            v,
+            kernel_size=self.window_size,
+            dilation=self.dilation,
+            padding=pad_pixel,
+        ).view(n, self.num_head, hidden_dim, window_area, token_count)
+        valid_keys = F.unfold(
+            torch.ones((1, 1, h, w), device=q.device, dtype=q.dtype),
+            kernel_size=self.window_size,
+            dilation=self.dilation,
+            padding=pad_pixel,
+        ).view(1, window_area, token_count).bool()
 
-        qk_mask = qk_mask * 1e+8 if (padded_qk.dtype
-                                     == torch.float32) else qk_mask * 1e+4
-        padded_qk = padded_qk - qk_mask
+        relative_emb = relative_emb.view(n, self.num_head, window_area, token_count)
+        local_logits = (q.unsqueeze(3) * unfolded_k).sum(dim=2) + relative_emb
+        local_logits = self.dropout(local_logits)
+        local_logits = local_logits.masked_fill(
+            ~valid_keys[:, None, :, :],
+            -1e8 if local_logits.dtype == torch.float32 else -1e4,
+        )
+        local_attn = torch.softmax(local_logits, dim=2)
 
-        padded_qk[padded_local_mask.expand(n, self.num_head, -1, -1,
-                                           -1)] += relative_emb.transpose(
-                                               -1, -2).reshape(-1)
-        padded_qk = self.dropout(padded_qk)
-
-        local_qk = padded_qk[padded_local_mask.expand(n, self.num_head, -1, -1,
-                                                      -1)]
-
-        global_qk = padded_qk[:, :, :, self.max_dis:-self.max_dis,
-                              self.max_dis:-self.max_dis].reshape(
-                                  n, self.num_head, h * w, h * w)
-
-        local_attn = torch.softmax(local_qk.reshape(
-            n, self.num_head, h * w, self.window_size * self.window_size),
-                                   dim=3)
-        global_attn = torch.softmax(global_qk, dim=3)
-
-        agg_bias = torch.einsum('bhnw,hcw->nbhc', local_attn,
-                                self.relative_emb_v).reshape(h * w, n, c)
-
-        agg_value = (global_attn @ v.transpose(-2, -1))
-
+        agg_bias = torch.einsum(
+            "bhnw,hcw->nbhc",
+            local_attn.transpose(-1, -2),
+            self.relative_emb_v,
+        ).reshape(token_count, n, c)
+        agg_value = torch.einsum(
+            "bhwn,bhdwn->nbhd",
+            local_attn,
+            unfolded_v,
+        ).reshape(token_count, n, c)
         output = agg_value + agg_bias
-
         output = self.projection(output)
 
         self.last_size_2d = (h, w)
-        return output, local_attn
+        return output, local_attn.transpose(-1, -2)
 
     def compute_mask(self, height, width, device=None):
         pad_height = height + 2 * self.max_dis
@@ -839,10 +833,20 @@ class LocalGatedPropagation(nn.Module):
 
         local_attn = self.dropout(local_attn)
 
-        global_attn = self.local2global(local_attn, h, w)
-
-        agg_value = (global_attn @ v.transpose(-2, -1)).permute(
-            2, 0, 1, 3).reshape(h * w, n, -1)
+        unfolded_v = self.pad_and_unfold(
+            v.view(n, -1, h, w)
+        ).view(
+            n,
+            self.num_head,
+            hidden_dim,
+            self.window_size * self.window_size,
+            h * w,
+        )
+        agg_value = torch.einsum(
+            "bhwn,bhdwn->nbhd",
+            local_attn,
+            unfolded_v,
+        ).reshape(h * w, n, -1)
 
         output = agg_value * u
 

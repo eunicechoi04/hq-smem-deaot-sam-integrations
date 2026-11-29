@@ -17,7 +17,9 @@ class DMDeAOTEngine(DMAOTEngine):
         super().__init__(aot_model, gpu_id, long_term_mem_gap,
                          short_term_mem_skip, max_len_long_term)
         self.layer_loss_scaling_ratio = layer_loss_scaling_ratio
-    def update_short_term_memory(self, curr_mask, curr_id_emb=None, skip_long_term_update=False):
+    def update_short_term_memory(self, curr_mask, curr_id_emb=None,
+                                 skip_long_term_update=False,
+                                 memory_decisions=None):
 
         if curr_id_emb is None:
             if len(curr_mask.size()) == 3 or curr_mask.size()[0] == 1:
@@ -49,7 +51,18 @@ class DMDeAOTEngine(DMAOTEngine):
             -self.short_term_mem_skip:]
         self.short_term_memories = self.short_term_memories_list[0]
 
-        if self.frame_step - self.last_mem_step >= self.long_term_mem_gap:
+        if memory_decisions is not None:
+            if not skip_long_term_update and memory_decisions:
+                applied_decisions = self.update_long_term_memory(
+                    lstt_curr_memories,
+                    curr_mask,
+                    memory_decisions=memory_decisions,
+                )
+            else:
+                applied_decisions = 0
+            self.last_mem_step = self.frame_step
+            return applied_decisions
+        elif self.frame_step - self.last_mem_step >= self.long_term_mem_gap:
             # skip the update of long-term memory or not
             if not skip_long_term_update: 
                 self.update_long_term_memory(lstt_curr_memories, curr_mask)

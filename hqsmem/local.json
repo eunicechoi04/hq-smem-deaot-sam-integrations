@@ -1,0 +1,37 @@
+{
+  "device": "cpu",
+  "float32": true,
+  "seed": 1000000007,
+  "teacher_forcing": true,
+  "enable_dino": true,
+  "enable_smem": true,
+  "dino": {
+    "model": "facebook/dinov2-small",
+    "dimensions": 384,
+    "longest_edge": 518,
+    "patch_size": 14,
+    "every_n_frames": 1,
+    "mask_similarity_threshold": 0.8,
+    "checkpoint": ""
+  },
+  "memory": {
+    "policy": "smem",
+    "capacity": 10,
+    "similarity_threshold": 0.5,
+    "freshness_weight": 0.2,
+    "long_term_interval": 30,
+    "short_term_gap": 2
+  },
+  "scheduler": {
+    "skipped_frame_policy": "tracker_only",
+    "iou_threshold": 0.59
+  },
+  "model": {
+    "tracker": "deaott",
+    "segmenter": "light_hq_sam",
+    "tracker_checkpoint": "",
+    "segmenter_checkpoint": "",
+    "segmenter_model_type": "vit_tiny",
+    "tracker_longest_edge": 640
+  }
+}

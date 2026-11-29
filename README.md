@@ -1,5 +1,50 @@
 # HQ‑SAM‑Gate: IoU‑Gated Mask Refinement for DMAOT (VOTS 2024 Runner‑up)
 
+## Modular HQ-SMem core
+
+The `hqsmem` package provides the portable configuration, frame scheduler,
+candidate/IoU selection utilities, and object-partitioned smart-memory policy.
+It is framework-neutral and can be imported without loading repository
+checkpoints. The initial local preset is at [`hqsmem/local.yaml`](hqsmem/local.yaml).
+
+Run configuration validation with:
+
+```bash
+python3 -m hqsmem.run hqsmem/local.json --dump-json
+```
+
+Core tests:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The `hqsmem_deaott` VOT adapter runs a DeAOT variant, Light HQ-SAM, DINOv2
+candidate selection, and teacher-forced mask commits. `model.tracker` selects a
+DeAOT model configuration (`deaots`, `deaott`, `deaotb`, `deaotl`,
+`r50_deaotl`, or `swinb_deaotl`) and `model.tracker_checkpoint` selects its
+checkpoint; `HQSMEM_TRACKER_CHECKPOINT` can override the checkpoint path. The
+default local preset uses DeAOT-T. Set `HQSMEM_SAM_HQ_PATH` to an official SAM-HQ
+source checkout and provide the segmenter checkpoint under `checkpoints/`. Run
+a sequence-level integration test from a configured VOT workspace with:
+
+```bash
+python -m vot test -s sequences/<sequence> hqsmem_deaott
+```
+
+The two components can be toggled independently with `enable_dino` and
+`enable_smem` in `hqsmem/local.json`, or overridden per VOT tracker using
+`HQSMEM_ENABLE_DINO=0|1` and `HQSMEM_ENABLE_SMEM=0|1`. SMem requires DINO
+descriptors, so disabling DINO while leaving SMem enabled is rejected. The
+`deaot_baseline` VOT registry entry turns both off and uses the ordinary DeAOT
+memory engine, allowing a tracker-only comparison.
+
+At each scheduled SMem update, the DeAOT adapter partitions long-term features
+per object and applies SMem's append, replace, and eviction decisions to the
+aligned K/V feature-frame entries. The reference entry is protected. An explicit
+runtime error is raised if an SMem decision cannot be matched to the tracker's
+feature memory, rather than silently letting the two banks diverge.
+
 > **DMAOT + HQ‑SAM with IoU‑gated refinement** for robust multi‑object tracking and high‑quality masks. This repo contains the exact runners we used for our **2nd‑place** VOTS 2024 entry, plus ablations (backbones, thresholds, parallelism, visualization, depth, and cycle priors).
 
 <p align="center">
@@ -208,5 +253,3 @@ Please cite the respective AOT/DeAOT, SAM/SAM‑HQ papers, and this repository.
 ```
 
 ---
-
-
